@@ -1,0 +1,33 @@
+
+# Dependencies
+node_modules/
+
+# Production build
+dist/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Firebase local configuration
+.firebase/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Private keys and certificates
+*.pem
+*serviceAccount*.json
+
+# Backup files
+*.backup.jsx
+rules-backup-phase2.txt
+
+# Unnecessary empty file
+/firebase
+
+# Operating system files
+.DS_Store
+Thumbs.db

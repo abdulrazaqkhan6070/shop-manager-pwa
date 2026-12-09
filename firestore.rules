@@ -1,0 +1,205 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isPlatformAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/platformAdmins/$(request.auth.uid));
+    }
+
+    function myProfile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function shopIsActive(shopId) {
+      return get(/databases/$(database)/documents/shops/$(shopId)).data.status == 'active';
+    }
+
+    // A signed-in member of this shop, while the shop is active.
+    function belongsToShop(shopId) {
+      return signedIn()
+        && myProfile().shopId == shopId
+        && shopIsActive(shopId);
+    }
+
+    function isOwnerOf(shopId) {
+      return belongsToShop(shopId) && myProfile().role == 'owner';
+    }
+
+    function isMoney(v) { return v is number && v >= 0; }
+    function isCount(v) { return v is int && v >= 0; }
+    function isDateKey(v) {
+      return v is string && v.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+    // Not in the future and not older than 90 days.
+    function saneTime(t) {
+      return t is timestamp
+        && t <= request.time + duration.value(10, 'm')
+        && t >= request.time - duration.value(90, 'd');
+    }
+
+    // ---------- shape checks ----------
+    function validProduct(d) {
+      return d.name is string && d.name.size() >= 2 && d.name.size() <= 120
+        && d.category is string
+        && isMoney(d.purchasePrice) && isMoney(d.sellingPrice)
+        && isCount(d.quantity) && isCount(d.lowStockThreshold);
+    }
+
+    function validCustomer(d) {
+      return d.name is string && d.name.size() >= 2 && d.name.size() <= 120
+        && d.phone is string && d.phone.size() >= 7 && d.phone.size() <= 20
+        && isMoney(d.totalPurchases) && isMoney(d.totalPaid)
+        && d.balance is number && d.balance >= -0.01;
+    }
+
+    function validNewSale(d) {
+      return d.invoiceNo is string
+        && d.items is list && d.items.size() > 0 && d.items.size() <= 100
+        && isMoney(d.subtotal) && isMoney(d.discount)
+        && d.total is number && d.total > 0
+        && isMoney(d.amountReceived) && isMoney(d.balance)
+        && math.abs(d.subtotal - d.discount - d.total) < 0.011
+        && d.amountReceived <= d.total + 0.011
+        && math.abs(d.total - d.amountReceived - d.balance) < 0.011
+        && (d.balance < 0.005 || d.customerId is string)
+        && d.paymentMethod in ['Cash', 'Bank Transfer', 'Other']
+        && d.status == 'completed'
+        && isDateKey(d.dateKey)
+        && saneTime(d.createdAt);
+    }
+
+    function validNewPayment(d) {
+      return d.amount is number && d.amount > 0
+        && d.method in ['Cash', 'Bank Transfer', 'Other']
+        && d.type in ['sale', 'payment']
+        && d.saleId is string
+        && isDateKey(d.dateKey)
+        && saneTime(d.createdAt);
+    }
+
+    function validNewStockMovement(d) {
+      return d.productId is string
+        && d.change is int && d.change != 0
+        && d.reason in ['opening', 'purchase', 'sale']
+        && isDateKey(d.dateKey)
+        && saneTime(d.createdAt);
+    }
+
+    function validNewPurchase(d) {
+      return d.productId is string
+        && d.quantity is int && d.quantity >= 1
+        && isMoney(d.unitCost) && isMoney(d.totalCost)
+        && isDateKey(d.dateKey)
+        && saneTime(d.createdAt);
+    }
+
+    function validExpense(d) {
+      return d.category is string
+        && d.amount is number && d.amount > 0
+        && isDateKey(d.dateKey);
+    }
+
+    // ---------- platform level ----------
+    // Your developer record. Readable only by yourself, never writable from the app.
+    match /platformAdmins/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // Links each login to one shop. Only you can create or change these.
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isPlatformAdmin());
+      allow create: if isPlatformAdmin()
+        && request.resource.data.keys().hasOnly(['shopId', 'role', 'email', 'createdAt'])
+        && request.resource.data.role in ['owner', 'staff'];
+      allow update, delete: if isPlatformAdmin();
+    }
+
+    // ---------- one shop ----------
+    match /shops/{shopId} {
+      // Members can read their shop record (name, status). Only you can change it.
+      allow read: if isPlatformAdmin()
+        || (signedIn() && myProfile().shopId == shopId);
+      allow write: if isPlatformAdmin();
+
+      match /products/{productId} {
+        allow read: if belongsToShop(shopId);
+        allow create, update: if belongsToShop(shopId) && validProduct(request.resource.data);
+        allow delete: if isOwnerOf(shopId);
+      }
+
+      match /customers/{customerId} {
+        allow read: if belongsToShop(shopId);
+        allow create: if belongsToShop(shopId)
+          && validCustomer(request.resource.data)
+          && request.resource.data.totalPurchases == 0
+          && request.resource.data.totalPaid == 0
+          && request.resource.data.balance == 0;
+        allow update: if belongsToShop(shopId) && validCustomer(request.resource.data);
+        // Only an owner, and only a customer with no history at all.
+        allow delete: if isOwnerOf(shopId)
+          && resource.data.totalPurchases == 0
+          && resource.data.totalPaid == 0
+          && resource.data.balance == 0;
+      }
+
+      match /sales/{saleId} {
+        allow read: if belongsToShop(shopId);
+        allow create: if belongsToShop(shopId) && validNewSale(request.resource.data);
+        // The only change allowed afterwards is a later payment.
+        allow update: if belongsToShop(shopId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'amountReceived'])
+          && request.resource.data.balance >= 0
+          && request.resource.data.balance <= resource.data.balance
+          && request.resource.data.amountReceived >= resource.data.amountReceived
+          && math.abs(request.resource.data.total - request.resource.data.amountReceived - request.resource.data.balance) < 0.011;
+        allow delete: if false;
+      }
+
+      match /payments/{paymentId} {
+        allow read: if belongsToShop(shopId);
+        allow create: if belongsToShop(shopId) && validNewPayment(request.resource.data);
+        allow update, delete: if false;
+      }
+
+      match /stockMovements/{movementId} {
+        allow read: if belongsToShop(shopId);
+        allow create: if belongsToShop(shopId) && validNewStockMovement(request.resource.data);
+        allow update, delete: if false;
+      }
+
+      match /purchases/{purchaseId} {
+        allow read: if belongsToShop(shopId);
+        allow create: if belongsToShop(shopId) && validNewPurchase(request.resource.data);
+        allow update, delete: if false;
+      }
+
+      match /expenses/{expenseId} {
+        allow read: if belongsToShop(shopId);
+        allow create: if belongsToShop(shopId) && validExpense(request.resource.data);
+        allow update: if false;
+        allow delete: if isOwnerOf(shopId);
+      }
+
+      // Invoice number counter: can only count up, one at a time.
+      match /counters/{counterId} {
+        allow read: if belongsToShop(shopId);
+        allow create: if belongsToShop(shopId)
+          && counterId == 'sales'
+          && request.resource.data.keys().hasOnly(['last'])
+          && request.resource.data.last == 1;
+        allow update: if belongsToShop(shopId)
+          && counterId == 'sales'
+          && request.resource.data.keys().hasOnly(['last'])
+          && request.resource.data.last == resource.data.last + 1;
+        allow delete: if false;
+      }
+    }
+  }
+}
